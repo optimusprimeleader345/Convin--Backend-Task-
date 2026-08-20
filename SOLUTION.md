@@ -1,67 +1,64 @@
 # Solution
 
-## What was broken, and why
+## What was broken
 
-**Duplicate call records / drifting stats.** `Ingest` deduplicated with a
-`SELECT` (`EventExists`) followed by a separate `INSERT`. That's a
-check-then-act race: two concurrent deliveries of the same `event_id` (the
-provider redelivers even after a 200) could both observe "not found" before
-either had inserted, so both proceeded to insert an event row, upsert the
-call, and increment `account_stats`. The `events` table only had a plain
-index on `event_id`, not a `UNIQUE` constraint, so nothing at the DB layer
-stopped the duplicate row either.
+**Duplicate events / wrong stats.**
+The code checked "does this event already exist?" and then inserted it —
+as two separate steps. If the same event arrived twice at almost the same
+time (which happens, since the provider retries), both requests could
+check first and both see "no, it doesn't exist yet." So both would insert
+it. That's how duplicates got in. The `events` table also had no unique
+constraint on `event_id`, so nothing stopped this from happening even at
+the database level.
 
-Independently, `stats.Cache.Record` mutated its map without holding
-`c.mu` at all (`Get` took a read lock; `Record` took none). Any two
-concurrent calls to `Record` race on the map, which can silently lose
-increments or panic under `go test -race` / real load — a second,
-separate contributor to stat drift even when every `event_id` is unique.
+There was a second, separate bug causing bad stats too. The in-memory
+stats cache had a `Get` function that used a lock, but the `Record`
+function — the one that actually writes new numbers — had no lock at all.
+So two requests writing to the same account's stats at the same time could
+step on each other and lose an update. This happens even without any
+duplicate events involved.
 
-**Recordings never marked processed, silently.** `processRecording` ran in
-a goroutine using the *inbound HTTP request's* `context.Context`. That
-context is canceled as soon as the handler returns — which happens right
-after the goroutine is launched — so the later `MarkRecordingProcessed`
-call almost always failed with a canceled-context error. That error was
-then discarded (`// TODO: handle`), which is why nothing showed up in the
-logs.
+**Recordings never marked as processed.**
+When a recording came in, the code started a background job to mark it
+processed later. But that job was using the context from the HTTP
+request. In Go, that context dies the second the request finishes — which
+is basically right after the background job starts. So the job would try
+to update the database with an already-dead context, fail, and the error
+just got thrown away without being logged. That's why nothing showed up
+in the logs.
 
-**In-flight work disappearing on deploy.** The recording goroutine was
-fire-and-forget: nothing tracked it, and `main.go`'s shutdown only called
-`srv.Shutdown`, which waits for active HTTP handlers, not detached
-goroutines. On SIGTERM the process could exit while recording jobs were
-mid-flight, silently dropping them — exactly the deploy symptom in the
-report.
+**Work disappearing during deploys.**
+That same background job wasn't tracked anywhere. When the app shuts down
+for a deploy, it only waits for HTTP requests to finish — it has no idea
+these background jobs exist. So if a job was still running when the
+deploy happened, it just got killed mid-way and the work was lost.
 
-## Why this deduplication strategy
+## Why I fixed dedup this way
 
-I made `event_id` uniqueness a Postgres `UNIQUE` constraint and replaced
-the two-step check-then-insert with one atomic
-`INSERT ... ON CONFLICT (event_id) DO NOTHING`, branching on rows-affected
-to decide whether to run the downstream effects (call upsert, stats
-increment, recording kick-off).
+I added a unique constraint on `event_id` in the database, and changed the
+insert to use `INSERT ... ON CONFLICT DO NOTHING`. This does the "check if
+it exists" and "insert it" as one single step instead of two, so there's
+no gap where two requests can both think they're first.
 
-I considered a Redis `SETNX event_id` as the dedup gate instead. It's
-appealing for being off the Postgres write path, but it introduces a
-window where Redis says "seen" while Postgres never durably got the row
-(e.g. a crash between the two calls) — the event is then dropped forever,
-which is worse than the bug we're fixing. Tying dedup to the same
-transaction as the durable write removes that window entirely: there is
-no state where "deduped" and "stored" can disagree. Redis is a good fit
-for a *fast rejection* layer in front of this (see below), just not as
-the source of truth for correctness.
+I also thought about using Redis instead — mark an event as "seen" in
+Redis before saving it. But that has a problem: if the app crashes right
+after marking it seen in Redis but before actually saving it to the
+database, that event is gone for good. Redis thinks it's handled, but it
+never actually got stored. That's worse than the original bug. Doing the
+check and the save together, in the same database step, means that can't
+happen.
 
-## At 10,000 webhooks/sec
+## What I'd change for 10,000 requests/sec
 
-The atomic `INSERT ... ON CONFLICT` still works correctness-wise, but
-every request would round-trip Postgres for dedup, which won't scale
-alone. I'd add a Redis `SET event_id NX EX <ttl>` in front as a
-probabilistic fast-path: a hit is almost certainly a duplicate and can be
-rejected before touching Postgres; a miss still goes through the
-Postgres-level constraint as the correctness backstop (so a Redis
-eviction or restart can't reintroduce the double-count bug — it can only
-cost a redundant DB round-trip). I'd also move `IncrementAccountStats`
-off the synchronous request path — batch increments in Redis and flush to
-Postgres on a short interval, or push events onto a queue and update
-`account_stats` from a consumer — since serializing every single-row
-`UPDATE ... SET call_count = call_count + 1` through one row will become
-the bottleneck well before 10k/sec.
+At that scale, hitting the database on every single request just to check
+for duplicates would become a bottleneck. I'd put Redis in front as a fast
+first check — if Redis says "already seen," reject it right away without
+touching the database. If Redis says "new," it still goes through the
+same database check as a backup, so even if Redis loses data, we never
+get a wrong answer, just some extra work.
+
+I'd also stop updating the stats table on every single webhook. Right now
+every request does its own database update to bump the call count by one,
+which gets slow fast under heavy load on the same account. I'd batch these
+updates instead — count them up somewhere fast like Redis and save them to
+the database every few seconds, rather than one at a time.
