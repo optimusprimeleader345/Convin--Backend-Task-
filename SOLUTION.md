@@ -2,7 +2,7 @@
 
 ## What was broken
 
-**Duplicate events / wrong stats.**
+Duplicate events / wrong stats.
 The code checked "does this event already exist?" and then inserted it —
 as two separate steps. If the same event arrived twice at almost the same
 time (which happens, since the provider retries), both requests could
@@ -18,7 +18,7 @@ So two requests writing to the same account's stats at the same time could
 step on each other and lose an update. This happens even without any
 duplicate events involved.
 
-**Recordings never marked as processed.**
+Recordings never marked as processed.
 When a recording came in, the code started a background job to mark it
 processed later. But that job was using the context from the HTTP
 request. In Go, that context dies the second the request finishes — which
@@ -27,7 +27,7 @@ to update the database with an already-dead context, fail, and the error
 just got thrown away without being logged. That's why nothing showed up
 in the logs.
 
-**Work disappearing during deploys.**
+Work disappearing during deploys.
 That same background job wasn't tracked anywhere. When the app shuts down
 for a deploy, it only waits for HTTP requests to finish — it has no idea
 these background jobs exist. So if a job was still running when the
